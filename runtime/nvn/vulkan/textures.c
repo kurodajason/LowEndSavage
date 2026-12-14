@@ -335,6 +335,7 @@ static Dead *dead;
 static int ndead, cap_dead;
 static void views_forget(TexBackend *b);
 static void evict_idle_images(void);
+static void vram_trim_force(void);  // (LowEndSavage: free old images at once when a new one does not fit)
 static bool image_format_fallback_error(VkResult r);
 static bool image_out_of_memory(VkResult r);
 static void log_memory_budget(const char *when);
@@ -712,12 +713,23 @@ static void create_image(NvnTexture *t, TexBackend *b) {
 #endif
         r = vmaCreateImage(g_vk.vma, &ci, &retry_ai, &b->image, &b->mem, NULL);
     }
-    if ((sparse ? image_format_fallback_error(r) : r != VK_SUCCESS) && b->feedback_ok) {
+    if (!sparse && image_out_of_memory(r)) {  // (LowEndSavage) same as the sparse path above, plus letting go of old images
+        log_memory_budget("at image allocation failure (LowEndSavage retry)");
+        renderer_flush();
+        vk_collect_dead();
+        evict_idle_images();
+        vram_trim_force();
+        renderer_flush();
+        vk_collect_dead();
+        r = vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, NULL);
+        LOG("[vk] LowEndSavage: image retry after letting go of old images: %s\n", r == VK_SUCCESS ? "worked" : "still no room");
+    }
+    if ((sparse ? image_format_fallback_error(r) : (r != VK_SUCCESS && !image_out_of_memory(r))) && b->feedback_ok) {
         b->feedback_ok = false;
         ci.usage &= ~VK_IMAGE_USAGE_ATTACHMENT_FEEDBACK_LOOP_BIT_EXT;
         r = vmaCreateImage(g_vk.vma, &ci, &ai, &b->image, &b->mem, NULL);
     }
-    if (sparse ? image_format_fallback_error(r) : r != VK_SUCCESS) {
+    if (sparse ? image_format_fallback_error(r) : (r != VK_SUCCESS && !image_out_of_memory(r))) {
         LOG("[vk] image creation failed (%d): nvn fmt %#x %ux%ux%u target %u\n", r, t->format, t->width, t->height, t->depth, t->target);
         ci.format = vf = VK_FORMAT_R8G8B8A8_UNORM;
         ci.pNext = NULL;  // (the fallback image is mutable as before, no format list)
@@ -1087,9 +1099,9 @@ static void zombies_expire(void) {  // (gpu lock held)
 #define VT_MAX_BYTES (128ull << 20)
 static uint64_t vt_evicted, vt_evicted_bytes, vt_back;
 
-static bool vt_evictable(const TexBackend *b, uint64_t now) {
+static bool vt_evictable(const TexBackend *b, uint64_t now, uint64_t min_age) {
     return b->refs > 0 && b->image && b->mem && !b->gpu_owned && !b->evicted && !b->pending_rgba && !b->glyph_gen && !b->block &&
-           !b->bc4_cpu && !b->gpu_bc4 && !b->kept && b->samples <= 1 && now - b->seen_frame > VT_MIN_AGE;
+           !b->bc4_cpu && !b->gpu_bc4 && !b->kept && b->samples <= 1 && now - b->seen_frame > min_age;
 }
 
 static int vt_older(const void *x, const void *y) {
@@ -1097,18 +1109,18 @@ static int vt_older(const void *x, const void *y) {
     return a->seen_frame < b->seen_frame ? -1 : a->seen_frame > b->seen_frame;
 }
 
-static void vram_trim(void) {  // (gpu lock held; once a frame from tex_backend)
+static void vram_trim_run(bool force) {  // (gpu lock held; once a frame from tex_backend; force: LowEndSavage, an image did not fit)
     static int off = -1;
     if (off < 0) off = getenv("SAVAGEWIND_VRAM_TRIM") && !atoi(getenv("SAVAGEWIND_VRAM_TRIM"));
     uint64_t now = renderer_present_count();
-    if (off || now % VT_EVERY) return;
+    if (off || (!force && now % VT_EVERY)) return;
     // Either count: the budget is of VMA's blocks (usage), which hold free room between images let go (VMA gives a block
     // back only once it is empty); room freed there takes the next images instead of a new block.
     uint64_t allocated, budget, usage;
     vram_device_local_allocated(&allocated, &budget);
     vram_device_local(&usage, NULL, NULL);
     uint64_t target = (uint64_t)(budget * VT_TARGET), held = usage > allocated ? usage : allocated;
-    if (!budget || held <= target) return;
+    if (!budget || (!force && held <= target)) return;
     static TexBackend **cand;
     static int cap;
     int n = 0;
@@ -1118,15 +1130,16 @@ static void vram_trim(void) {  // (gpu lock held; once a frame from tex_backend)
         uint64_t sz = b->mem_bytes > 0 ? (uint64_t)b->mem_bytes : 0;
         if (b->gpu_owned) gpu_bytes += sz;
         else cpu_bytes += sz;
-        if (!vt_evictable(b, now)) continue;
+        if (!vt_evictable(b, now, force ? 3 : VT_MIN_AGE)) continue;
         old_bytes += sz;
         if (n == cap) { cap = cap ? cap * 2 : 1024; cand = realloc(cand, cap * sizeof *cand); }
         cand[n++] = b;
     }
     qsort(cand, n, sizeof *cand, vt_older);
-    uint64_t freed = 0, need = held - target;
+    uint64_t freed = 0, need = force ? (384ull << 20) : held - target;
+    const uint64_t max_free = force ? (512ull << 20) : VT_MAX_BYTES;
     int k = 0;
-    for (; k < n && freed < need && freed < VT_MAX_BYTES; k++) {
+    for (; k < n && freed < need && freed < max_free; k++) {
         TexBackend *b = cand[k];
         VmaAllocationInfo ai;
         vmaGetAllocationInfo(g_vk.vma, b->mem, &ai);
@@ -1148,6 +1161,9 @@ static void vram_trim(void) {  // (gpu lock held; once a frame from tex_backend)
             (unsigned long long)vt_evicted, (unsigned long long)(vt_evicted_bytes >> 20), (unsigned long long)vt_back);
     }
 }
+
+static void vram_trim(void) { vram_trim_run(false); }
+static void vram_trim_force(void) { vram_trim_run(true); }
 
 static TexBackend *tex_backend(NvnTexture *t) {
     TexBackend *b = t->backend;
