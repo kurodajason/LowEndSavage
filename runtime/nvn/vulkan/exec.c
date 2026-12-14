@@ -6019,7 +6019,9 @@ static bool gmem_import(uint64_t size) {
 static bool gmem_sparse_create(uint64_t size) {
 #ifdef _WIN32
     if (!plat_guest_sparse_heap_enabled()) return false;
-    if (!g_vk.sparse_buffer || !g_vk.sparse_queue || !g_vk.sparse_nonresident_strict || !g_vk.sparse_host_import) {
+    // (LowEndSavage) strict nonresident access is no longer required: an Intel UHD 610 lacks it, and the whole 3120 MB heap
+    // imported at once leaves too little of its 4 GB of shared memory for textures.
+    if (!g_vk.sparse_buffer || !g_vk.sparse_queue || !g_vk.sparse_host_import) {
         LOG("[vk] sparse guest heap incompatible with GPU: \n sparse buffer %s\n sparse queue %s\n strict nonresident access %s\n host import %s\n",
             g_vk.sparse_buffer ? "available" : "unavailable",
             g_vk.sparse_queue ? "available" : "unavailable",
@@ -6608,7 +6610,7 @@ static bool guest_direct(uint64_t addr, uint64_t size, VkBuffer *buf, VkDeviceSi
     if (copy || addr < HEAP_BASE) return false;
 #ifdef _WIN32
     if (plat_guest_sparse_heap_enabled() && g_vk.sparse_buffer && g_vk.sparse_queue &&
-        g_vk.sparse_nonresident_strict && g_vk.sparse_host_import && addr < HEAP_BASE + HEAP_MAX &&
+        g_vk.sparse_host_import && addr < HEAP_BASE + HEAP_MAX &&
         size && addr + size > addr) {
         uint64_t end = addr + size;
         uint64_t heap_size = (kernel_heap_size() + 0xFFFF) & ~0xFFFFull;
