@@ -697,6 +697,7 @@ static ssize_t prw(int fd, void *buf, size_t n, off_t off, bool write) {
     if (h == INVALID_HANDLE_VALUE) return -1;
     size_t done = 0;
     DWORD max = 0x4000000;  // (64 MB a request)
+    int noaccess_retries = 0;
     while (done < n) {
         OVERLAPPED ov = {0};
         uint64_t o = (uint64_t)off + done;
@@ -708,6 +709,16 @@ static ssize_t prw(int fd, void *buf, size_t n, off_t off, bool write) {
         if (!ok) {
             DWORD e = GetLastError();
             if (e == ERROR_HANDLE_EOF) break;
+            // LowEndSavage: a read into guest memory that is only reserved (the lazy commit of the sparse heap) fails
+            // in the kernel with ERROR_NOACCESS (998), where the vectored handler never runs: a mod's file (the overlay
+            // read) came back empty and the game crashed at startup. Touch each page first (the handler commits it),
+            // then read again.
+            if (e == ERROR_NOACCESS && !write && noaccess_retries++ < 4) {
+                uintptr_t a = (uintptr_t)buf + done, end = a + chunk;
+                for (; a < end; a = (a & ~(uintptr_t)4095) + 4096) (void)*(volatile char *)a;
+                (void)*(volatile char *)(end - 1);
+                continue;
+            }
             // A big request some drives and drivers turn down for its size alone (an external or network drive: not
             // enough system resources for one read of a whole pack, #1301): the same bytes in smaller pieces
             if ((e == ERROR_NO_SYSTEM_RESOURCES || e == ERROR_WORKING_SET_QUOTA || e == ERROR_NOT_ENOUGH_MEMORY ||
